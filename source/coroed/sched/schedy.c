@@ -33,7 +33,7 @@ enum {
 enum {
   // Каждые столько шагов шедулера повышаем приоритет всех задач, дабы спасти их от возможного голодания
   // Т. е. когда много высокоприоритетных задач захватывают волкер
-  AGING_THRESHOLD = 100,
+  AGING_THRESHOLD = 1000,
 }; // @spidyboom
 
 enum {
@@ -285,10 +285,10 @@ int sched_loop(void* argument) {
 
     sched_release(task);
 
-    // Hint: где-то здесь можно было бы опросить
-    //       механизмы для неблокирующего ввода-вывода
-    //       и перевести удовлетворенные BLOCKED
-    //       потоки в RUNNABLE состояние.
+    // @spidyboom
+    spinlock_lock(&sched_lock);
+    global_ticks++;
+    spinlock_unlock(&sched_lock);
   }
 
   return 0;
@@ -310,7 +310,6 @@ struct task* sched_acquire_next() {
     spinlock_lock(&sched_lock);
 
     // Периодически поднимаем все задачи в наивысшую очередь
-    global_ticks++;
     if (global_ticks >= AGING_THRESHOLD) {
       global_ticks = 0;
       for (int p = PRIORITY_LOW; p > PRIORITY_HIGH; --p) {
