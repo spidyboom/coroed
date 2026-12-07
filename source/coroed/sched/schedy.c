@@ -112,6 +112,7 @@ struct worker {
 static struct spinlock tasks_lock;              // Защищает список задач
 static size_t next_task_index = 0;              // Для планирования round-robin
 static struct task tasks[SCHED_THREADS_LIMIT];  // Список всех задач
+static size_t active_tasks = 0;                 // Счетчик живых задач @spidyboom
 
 // Hint: для реализации более сложных схем управления, вам
 //       вам могут понадобиться связаные списки (`core/list.h`).
@@ -142,6 +143,7 @@ void sched_worker_init(struct worker* worker, size_t index) {
 
 void sched_init() {
   spinlock_init(&tasks_lock);
+  active_tasks = 0;  // Сброс счетчика при новом запуске @spidyboom
   for (size_t i = 0; i < SCHED_THREADS_LIMIT; ++i) {
     sched_task_init(&tasks[i]);
   }
@@ -205,7 +207,21 @@ int sched_loop(void* argument) {
   for (;;) {
     struct task* task = sched_acquire_next();
     if (task == NULL) {
-      break;
+      // @spidyboom
+      // Тасок нету. Но есть ли они вообщее?
+      spinlock_lock(&tasks_lock);
+      bool really_no_tasks = (active_tasks == 0);
+      spinlock_unlock(&tasks_lock);
+
+      if (really_no_tasks) {
+        break; // Задач нету. Воркер может умирать.
+      }
+      
+      // Задачи есть, но они все в статусе RUNNING или заблокированы.
+      // Не умираем, а даем небольшую паузу и пробуем снова.
+      SPINLOOP(1000); 
+      continue; 
+      // @spidyboom
     }
 
     sched_switch_to(worker, task);
@@ -235,12 +251,15 @@ struct task* sched_acquire_next() {
 
     for (size_t i = 0; i < SCHED_THREADS_LIMIT; ++i) {
       struct task* task = &tasks[next_task_index];
+
+      // Планирование round-robin
+      // Перенесли его до проверки на захват другим воркером, так как там внутри прописан continue
+      // @spidyboom
+      next_task_index = (next_task_index + 1) % SCHED_THREADS_LIMIT;
+
       if (!spinlock_try_lock(&task->lock)) {
         continue;
       }
-
-      // Планирование round-robin
-      next_task_index = (next_task_index + 1) % SCHED_THREADS_LIMIT;
 
       if (task->thread != NULL && task->state == UTHREAD_RUNNABLE) {
         spinlock_unlock(&tasks_lock);
@@ -264,6 +283,14 @@ void sched_release(struct task* task) {
     // еще, например, разблокировать зависимые задачи.
     uthread_reset(task->thread);
     task->state = UTHREAD_ZOMBIE;
+
+    // Задача окончательно мертва
+    // Делаем это под защитой спинлока, чтобы избежать гонок
+    // @spidyboom
+    spinlock_lock(&tasks_lock);
+    if (active_tasks > 0) active_tasks--;
+    spinlock_unlock(&tasks_lock);
+
   } else if (task->state == UTHREAD_RUNNING) {
     task->state = UTHREAD_RUNNABLE;
   } else /* if (task->state == UTHREAD_BLOCKED) */ {
@@ -316,6 +343,11 @@ task_t sched_try_submit(void (*entry)(), void* argument) {
       uthread_set_arg_0(task->thread, task);
       uthread_set_arg_1(task->thread, argument);
       task->state = UTHREAD_RUNNABLE;
+
+      // @spidyboom
+      spinlock_lock(&tasks_lock);
+      active_tasks++;
+      spinlock_unlock(&tasks_lock);
     }
 
     spinlock_unlock(&task->lock);
