@@ -15,6 +15,27 @@
 #include "kthread.h"
 #include "uthread.h"
 
+#include "coroed/core/list.h" // @spidyboom
+
+enum {
+  PRIORITY_HIGH = 0,
+  PRIORITY_MEDIUM = 1,
+  PRIORITY_LOW = 2,
+  PRIORITY_COUNT = 3,
+}; // @spidyboom
+
+enum {
+  QUANTUM_HIGH = 2,
+  QUANTUM_MEDIUM = 4,
+  QUANTUM_LOW = 8,
+}; // @spidyboom
+
+enum {
+  // Каждые столько шагов шедулера повышаем приоритет всех задач, дабы спасти их от возможного голодания
+  // Т. е. когда много высокоприоритетных задач захватывают волкер
+  AGING_THRESHOLD = 100,
+}; // @spidyboom
+
 enum {
   /**
    * Максимальное количество файберов, которое может
@@ -74,6 +95,20 @@ struct task {
    * Защищает поля структуры от неупорядоченного доступа.
    */
   struct spinlock lock;
+
+  /* @spidybooom */
+
+  /** Текущий уровень приоритета (0 = HIGH, 2 = LOW). */
+  int priority;
+
+  /** Сколько шагов задача уже отработала в текущем кванте. */
+  size_t steps_in_quantum;
+
+  /** Лимит шагов для текущего уровня приоритета. */
+  size_t quantum_limit;
+
+  /** Узел для включения в одну из очередей ready_queues. */
+  struct list_node sched_node;
 };
 
 /**
@@ -109,10 +144,14 @@ struct worker {
   } statistics;       // Локальная статистика работяги
 };
 
-static struct spinlock tasks_lock;              // Защищает список задач
-static size_t next_task_index = 0;              // Для планирования round-robin
+static struct spinlock sched_lock;              // Защищает список задач
+// static size_t next_task_index = 0;              // Для планирования round-robin @spidyboom
 static struct task tasks[SCHED_THREADS_LIMIT];  // Список всех задач
 static size_t active_tasks = 0;                 // Счетчик живых задач @spidyboom
+
+/* @spidyboom */
+static struct list_node ready_queues[PRIORITY_COUNT];  // Очереди по приоритетам
+static size_t global_ticks = 0;                        // Для aging (повышения приоритета)
 
 // Hint: для реализации более сложных схем управления, вам
 //       вам могут понадобиться связаные списки (`core/list.h`).
@@ -128,6 +167,12 @@ void sched_task_init(struct task* task) {
   task->worker = NULL;
   task->state = UTHREAD_ZOMBIE;
   spinlock_init(&task->lock);
+
+  // @spidyboom
+  task->priority = PRIORITY_HIGH;
+  task->steps_in_quantum = 0;
+  task->quantum_limit = QUANTUM_HIGH;
+  list_init(&task->sched_node);
 }
 
 /**
@@ -142,8 +187,15 @@ void sched_worker_init(struct worker* worker, size_t index) {
 }
 
 void sched_init() {
-  spinlock_init(&tasks_lock);
+  spinlock_init(&sched_lock);
   active_tasks = 0;  // Сброс счетчика при новом запуске @spidyboom
+  global_ticks = 0; // Сброс счетчика при новом запуске @spidyboom
+
+  for (int i = 0; i < PRIORITY_COUNT; ++i) {
+    list_init(&ready_queues[i]);
+  }
+
+
   for (size_t i = 0; i < SCHED_THREADS_LIMIT; ++i) {
     sched_task_init(&tasks[i]);
   }
@@ -209,9 +261,9 @@ int sched_loop(void* argument) {
     if (task == NULL) {
       // @spidyboom
       // Тасок нету. Но есть ли они вообщее?
-      spinlock_lock(&tasks_lock);
+      spinlock_lock(&sched_lock);
       bool really_no_tasks = (active_tasks == 0);
-      spinlock_unlock(&tasks_lock);
+      spinlock_unlock(&sched_lock);
 
       if (really_no_tasks) {
         break; // Задач нету. Воркер может умирать.
@@ -242,35 +294,59 @@ int sched_loop(void* argument) {
   return 0;
 }
 
+/**
+ * Получить указатель на структуру task по указателю на её sched_node.
+ * @spidyboom
+ */
+static inline struct task* task_from_node(struct list_node* node) {
+  return (struct task*)((char*)node - offsetof(struct task, sched_node));
+}
+
 struct task* sched_acquire_next() {
   // На всякий случай пытаемся найти задачу несколько раз,
   // так как какие-то `task->lock` могли быть отпущены.
 
   for (size_t attempt = 0; attempt < SCHED_NEXT_MAX_ATTEMPTS; ++attempt) {
-    spinlock_lock(&tasks_lock);  // Защитим `next_task_index`
+    spinlock_lock(&sched_lock);
 
-    for (size_t i = 0; i < SCHED_THREADS_LIMIT; ++i) {
-      struct task* task = &tasks[next_task_index];
-
-      // Планирование round-robin
-      // Перенесли его до проверки на захват другим воркером, так как там внутри прописан continue
-      // @spidyboom
-      next_task_index = (next_task_index + 1) % SCHED_THREADS_LIMIT;
-
-      if (!spinlock_try_lock(&task->lock)) {
-        continue;
+    // Периодически поднимаем все задачи в наивысшую очередь
+    global_ticks++;
+    if (global_ticks >= AGING_THRESHOLD) {
+      global_ticks = 0;
+      for (int p = PRIORITY_LOW; p > PRIORITY_HIGH; --p) {
+        while (!list_is_empty(&ready_queues[p])) {
+          struct list_node* node = list_pop_front(&ready_queues[p]);
+          struct task* t = task_from_node(node);
+          t->priority = PRIORITY_HIGH;
+          t->steps_in_quantum = 0;
+          t->quantum_limit = QUANTUM_HIGH;
+          list_push_back(&ready_queues[PRIORITY_HIGH], node);
+        }
       }
-
-      if (task->thread != NULL && task->state == UTHREAD_RUNNABLE) {
-        spinlock_unlock(&tasks_lock);
-        return task;
-      }
-
-      spinlock_unlock(&task->lock);
     }
 
-    spinlock_unlock(&tasks_lock);
-    SPINLOOP(2 * attempt);
+    // Ищем задачу, начиная с наивысшего приоритета
+    struct task* selected = NULL;
+    for (int p = PRIORITY_HIGH; p < PRIORITY_COUNT; ++p) {
+      if (!list_is_empty(&ready_queues[p])) {
+        struct list_node* node = list_pop_front(&ready_queues[p]);
+        selected = task_from_node(node);
+        break;
+      }
+    }
+
+    if (selected == NULL) {
+      spinlock_unlock(&sched_lock);
+      SPINLOOP(2 * attempt);
+      continue;
+    }
+
+    // Захватываем лок задачи, всё ещё держа sched_lock,
+    // чтобы никто не успел переиспользовать задачу между
+    // извлечением из очереди и захватом лока. 
+    spinlock_lock(&selected->lock);
+    spinlock_unlock(&sched_lock);
+    return selected;
   }
 
   return NULL;
@@ -278,24 +354,45 @@ struct task* sched_acquire_next() {
 
 void sched_release(struct task* task) {
   task->worker = NULL;
+
   if (task->state == UTHREAD_FINISHED) {
-    // Отправляем задачу на кладбище, а могли бы
-    // еще, например, разблокировать зависимые задачи.
     uthread_reset(task->thread);
     task->state = UTHREAD_ZOMBIE;
 
-    // Задача окончательно мертва
-    // Делаем это под защитой спинлока, чтобы избежать гонок
-    // @spidyboom
-    spinlock_lock(&tasks_lock);
+    // Сбрасываем поля очередей, для того чтобы задача была clean для переиспользования
+    task->priority = PRIORITY_HIGH;
+    task->steps_in_quantum = 0;
+    task->quantum_limit = QUANTUM_HIGH;
+
+    spinlock_lock(&sched_lock);
     if (active_tasks > 0) active_tasks--;
-    spinlock_unlock(&tasks_lock);
+    spinlock_unlock(&sched_lock);
 
   } else if (task->state == UTHREAD_RUNNING) {
     task->state = UTHREAD_RUNNABLE;
-  } else /* if (task->state == UTHREAD_BLOCKED) */ {
+    task->steps_in_quantum++;
+
+    // Если задача исчерпала квант и не на самом низком уровне - понижаем её в более низкую очередь
+    if (task->steps_in_quantum >= task->quantum_limit &&
+        task->priority < PRIORITY_LOW) {
+      task->priority++;
+      task->steps_in_quantum = 0;
+      switch (task->priority) {
+        case PRIORITY_MEDIUM: task->quantum_limit = QUANTUM_MEDIUM; break;
+        case PRIORITY_LOW:    task->quantum_limit = QUANTUM_LOW;    break;
+        default: break;
+      }
+    }
+
+    // Возвращаем задачу в хвост очереди
+    spinlock_lock(&sched_lock);
+    list_push_back(&ready_queues[task->priority], &task->sched_node);
+    spinlock_unlock(&sched_lock);
+
+  } else {
     assert(false && "Not implemented");
   }
+
   spinlock_unlock(&task->lock);
 }
 
@@ -342,12 +439,18 @@ task_t sched_try_submit(void (*entry)(), void* argument) {
       uthread_set_entry(task->thread, entry);
       uthread_set_arg_0(task->thread, task);
       uthread_set_arg_1(task->thread, argument);
+
       task->state = UTHREAD_RUNNABLE;
+      task->priority = PRIORITY_HIGH;
+      task->steps_in_quantum = 0;
+      task->quantum_limit = QUANTUM_HIGH;
 
       // @spidyboom
-      spinlock_lock(&tasks_lock);
+      // Добавляем задачу в наивысшую очередь
+      spinlock_lock(&sched_lock);
+      list_push_back(&ready_queues[PRIORITY_HIGH], &task->sched_node);
       active_tasks++;
-      spinlock_unlock(&tasks_lock);
+      spinlock_unlock(&sched_lock);
     }
 
     spinlock_unlock(&task->lock);
